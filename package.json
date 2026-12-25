@@ -1,0 +1,28 @@
+{
+  "name": "cdk-quantum-safe-guardrails",
+  "version": "0.2.0",
+  "description": "Post-quantum TLS guardrails for AWS CDK: fail synth on quantum-vulnerable load balancers, databases, public endpoints and keys, mapped to NIST.",
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/harshamogali/cdk-quantum-safe-guardrails.git" },
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "bin": { "quantum-safe-check": "dist/src/cli.js" },
+  "files": ["dist/src", "policies", "docs"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "generate": "npm run build && node dist/examples/generate.js",
+    "example:compliant": "npm run build && node dist/examples/compliant.js",
+    "example:noncompliant": "npm run build && node dist/examples/noncompliant.js",
+    "prepare": "tsc -p ."
+  },
+  "keywords": ["aws", "cdk", "post-quantum", "quantum-safe", "ml-kem", "tls", "nist", "guardrails"],
+  "peerDependencies": { "aws-cdk-lib": "^2.279.0", "constructs": "^10.8.1" },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "aws-cdk-lib": "^2.279.0",
+    "constructs": "^10.8.1",
+    "typescript": "^7.1.2"
+  }
+}

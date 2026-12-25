@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target": "ES2023", "module": "node16", "moduleResolution": "node16",
+    "lib": ["ES2023"], "types": ["node"], "rootDir": ".", "outDir": "dist",
+    "strict": true, "noEmitOnError": true, "noUnusedLocals": true, "noImplicitReturns": true,
+    "declaration": true, "skipLibCheck": true
+  },
+  "include": ["src", "test", "examples"]
+}
