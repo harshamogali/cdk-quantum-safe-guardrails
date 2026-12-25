@@ -106,10 +106,29 @@ test('QS-ELB-03 to 06', () => {
   assert.deepEqual(ids({ R: { Type: 'AWS::ElasticLoadBalancing::LoadBalancer' } }), ['QS-ELB-06']);
 });
 
+test('QS-ELB-03 follows a TLS listener to a plaintext target group', () => {
+  const G = (Protocol: unknown) => ({ G: { Type: 'AWS::ElasticLoadBalancingV2::TargetGroup', Properties: { Protocol } } });
+  const nlb = (Protocol: unknown, group: unknown, DefaultActions: unknown = [{ Type: 'forward', TargetGroupArn: { Ref: 'G' } }]) =>
+    ids({ ...listener({ Protocol, Port: 443, SslPolicy: Protocol === 'TCP' ? undefined : RES_PQ, DefaultActions }), ...G(group) });
+  assert.deepEqual(nlb('TLS', 'TLS'), []);
+  assert.deepEqual(nlb('TCP', 'TCP'), ['QS-ELB-05']);
+  for (const g of ['TCP', 'TCP_UDP', CFN_IF('TLS', 'TCP')]) assert.deepEqual(nlb('TLS', g), ['QS-ELB-03'], JSON.stringify(g));
+  const weighted = { TargetGroups: [{ TargetGroupArn: { Ref: 'G' } }] };
+  for (const ForwardConfig of [weighted, CFN_IF(weighted)]) assert.deepEqual(nlb('TLS', 'TCP', [{ Type: 'forward', ForwardConfig }]), ['QS-ELB-03']);
+  assert.deepEqual(ids(G(CFN_IF('HTTPS', 'TLS'))), []);
+});
+
+test('QS-ELB-05 covers QUIC and conditional protocols', () => {
+  for (const Protocol of ['QUIC', 'TCP_QUIC', CFN_IF('TCP', 'UDP')]) assert.deepEqual(ids(listener({ Protocol, Port: 443 })), ['QS-ELB-05'], JSON.stringify(Protocol));
+  assert.deepEqual(ids(https(CFN_IF(RES_PQ, TLS13_PQ))), []);
+  assert.deepEqual(ids(https(CFN_IF(RES_PQ))), ['QS-ELB-01']);
+  assert.deepEqual(ids({ R: { Type: 'AWS::ElasticLoadBalancingV2::LoadBalancer', Properties: { LoadBalancerAttributes: [null] } } }), ['QS-ELB-04']);
+});
+
 test('CloudFront', () => {
   const dist = (o: { min?: string; viewer?: string; origin?: string; tls?: string[] } = {}) => ({
     R: { Type: 'AWS::CloudFront::Distribution', Properties: { DistributionConfig: {
-      ViewerCertificate: { MinimumProtocolVersion: o.min ?? 'TLSv1.2_2025' },
+      ViewerCertificate: { AcmCertificateArn: 'arn', MinimumProtocolVersion: o.min ?? 'TLSv1.2_2025' },
       DefaultCacheBehavior: { ViewerProtocolPolicy: o.viewer ?? 'https-only' },
       Origins: [{ CustomOriginConfig: { OriginProtocolPolicy: o.origin ?? 'https-only', OriginSSLProtocols: o.tls ?? ['TLSv1.2'] } }, { S3OriginConfig: {} }],
     } } },
@@ -130,7 +149,7 @@ test('CloudFront conditions are checked on both branches', () => {
   const bad = { ViewerProtocolPolicy: 'allow-all' };
   const custom = (OriginProtocolPolicy: string) => ({ OriginProtocolPolicy, OriginSSLProtocols: ['TLSv1.2'] });
   const dist = (o: object) => ids({ R: { Type: 'AWS::CloudFront::Distribution', Properties: { DistributionConfig: {
-    ViewerCertificate: { MinimumProtocolVersion: 'TLSv1.2_2025' }, DefaultCacheBehavior: good, ...o } } } });
+    ViewerCertificate: { AcmCertificateArn: 'arn', MinimumProtocolVersion: 'TLSv1.2_2025' }, DefaultCacheBehavior: good, ...o } } } });
   for (const CacheBehaviors of [CFN_IF([good]), [CFN_IF(good)], CFN_IF([good], CFN_IF([], [good])), { Ref: 'AWS::NoValue' }]) {
     assert.deepEqual(dist({ CacheBehaviors }), [], JSON.stringify(CacheBehaviors));
   }
@@ -143,6 +162,25 @@ test('CloudFront conditions are checked on both branches', () => {
   for (const Origins of [CFN_IF([{ CustomOriginConfig: custom('http-only') }]), [{ CustomOriginConfig: CFN_IF(custom('https-only'), custom('http-only')) }], { Ref: 'Param' }]) {
     assert.deepEqual(dist({ Origins }), ['QS-CF-02'], JSON.stringify(Origins));
   }
+});
+
+test('QS-CF-01 rejects the default certificate, whose minimum version is ignored', () => {
+  const NO = { Ref: 'AWS::NoValue' };
+  const cert = (ViewerCertificate: unknown) => ids({ R: { Type: 'AWS::CloudFront::Distribution', Properties: { DistributionConfig: {
+    ViewerCertificate, DefaultCacheBehavior: { ViewerProtocolPolicy: 'https-only' } } } } }, { mode: 'strict' });
+  const min = { MinimumProtocolVersion: 'TLSv1.3_2025' };
+  const custom = { AcmCertificateArn: { Ref: 'Cert' }, ...min };
+  for (const ok of [custom, { IamCertificateId: 'x', ...min }, { ...custom, CloudFrontDefaultCertificate: false }, CFN_IF(custom, custom),
+    { ...min, AcmCertificateArn: CFN_IF('a'), IamCertificateId: CFN_IF(NO, 'i') }]) {
+    assert.deepEqual(cert(ok), [], JSON.stringify(ok));
+  }
+  for (const bad of [min, { ...min, AcmCertificateArn: CFN_IF('arn') }, { ...min, AcmCertificateArn: CFN_IF('a'), IamCertificateId: CFN_IF('i') }, { CloudFrontDefaultCertificate: true, ...min }, { CloudFrontDefaultCertificate: 'true', ...min }, CFN_IF(custom),
+    { ...min, AcmCertificateArn: CFN_IF('arn'), CloudFrontDefaultCertificate: CFN_IF(NO, true) }, { ...custom, CloudFrontDefaultCertificate: { Ref: 'P' } }]) {
+    assert.deepEqual(cert(bad), ['QS-CF-01'], JSON.stringify(bad));
+  }
+  const legacy = { R: { Type: 'AWS::CloudFront::Distribution', Properties: { DistributionConfig: { ViewerCertificate: custom,
+    DefaultCacheBehavior: { ViewerProtocolPolicy: 'https-only' }, CustomOrigin: { OriginProtocolPolicy: 'http-only' } } } } };
+  assert.deepEqual(ids(legacy), ['QS-CF-02']);
 });
 
 test('API Gateway', () => {
@@ -199,6 +237,73 @@ test('QS-RDS-03 exposure, and cluster members inherit cluster settings', () => {
   assert.deepEqual(ids(db({ PubliclyAccessible: undefined })), ['QS-RDS-03']);
   assert.deepEqual(ids(db({ StorageEncrypted: undefined })), ['QS-RDS-03']);
   assert.deepEqual(ids({ R: { Type: 'AWS::RDS::DBInstance', Properties: { DBClusterIdentifier: { Ref: 'C' }, PubliclyAccessible: false } } }), []);
+});
+
+test('An empty or conditional cluster identifier does not skip the database checks', () => {
+  const weak = (DBClusterIdentifier: unknown) => ids(db({ EngineVersion: '13.1', StorageEncrypted: false, DBClusterIdentifier }, null));
+  for (const v of [undefined, null, { Ref: 'AWS::NoValue' }, CFN_IF({ Ref: 'C' })]) {
+    assert.deepEqual(weak(v), ['QS-RDS-01', 'QS-RDS-02', 'QS-RDS-03'], JSON.stringify(v));
+  }
+  assert.deepEqual(weak(CFN_IF({ Ref: 'C' }, 'other')), []);
+});
+
+test('Read replicas inherit from a source in the same template', () => {
+  const replica = (source: object, o: object = {}) => ({ Type: 'AWS::RDS::DBInstance', Properties: { SourceDBInstanceIdentifier: source, PubliclyAccessible: false, ...o } });
+  const arn = (id: string) => ({ 'Fn::Join': ['', ['arn:aws:rds:', { Ref: 'AWS::Region' }, ':db:', { Ref: id }]] });
+  const good = db({});
+  assert.deepEqual(ids({ ...good, Rep: replica({ Ref: 'R' }) }), []);
+  assert.deepEqual(ids({ ...good, Rep: replica(arn('R')), Second: replica({ 'Fn::GetAtt': ['Rep', 'DBInstanceArn'] }) }), []);
+  const only = (resources: Record<string, any>) => run(resources).filter((f) => f.logicalId === 'Rep');
+  const failed = (resources: Record<string, any>) => [...new Set(only(resources).map((f) => f.ruleId))].sort();
+  assert.deepEqual(failed({ ...good, Rep: replica({ Ref: 'R' }, { PubliclyAccessible: true }) }), ['QS-RDS-03']);
+  assert.deepEqual(failed({ ...good, Rep: replica({ Ref: 'R' }, { EngineVersion: '17.1' }) }), ['QS-RDS-01']);
+  assert.deepEqual(failed({ ...db({ EngineVersion: '13.1', StorageEncrypted: false }, null), Rep: replica({ Ref: 'R' }) }), ['QS-RDS-01', 'QS-RDS-02', 'QS-RDS-03']);
+  const outside = only({ Rep: replica({ Ref: 'Param' }) });
+  assert.equal(outside.length, 3);
+  assert.ok(outside.every((f) => /source that is not in this template/.test(f.message)));
+  assert.equal(failed({ Rep: replica({ Ref: 'Rep' }) }).length, 3); // a loop must end
+  // Encryption comes from the source, so the replica's own value proves nothing.
+  const pinned = { Engine: 'postgres', EngineVersion: '18.3', StorageEncrypted: true, DBParameterGroupName: { Ref: 'G' } };
+  assert.deepEqual(failed({ ...good, Rep: replica({ Ref: 'Param' }, pinned) }), ['QS-RDS-03']);
+  assert.deepEqual(failed({ ...good, Rep: replica(CFN_IF('other'), pinned) }), ['QS-RDS-03']);
+  assert.deepEqual(failed({ ...db({ StorageEncrypted: false }), Rep: replica({ Ref: 'R' }, pinned) }), ['QS-RDS-03']);
+  for (const key of ['SourceDbiResourceId', 'SourceDbClusterResourceId', 'SourceDBInstanceAutomatedBackupsArn']) {
+    assert.deepEqual(ids(db({ [key]: 'x' })), ['QS-RDS-03'], key);
+  }
+  // A point-in-time restore gets the default parameter group.
+  for (const o of [{ UseLatestRestorableTime: true }, { UseLatestRestorableTime: CFN_IF(true) }, { RestoreTime: '2026-12-01T00:00:00Z' }]) {
+    assert.deepEqual(failed({ ...good, Rep: replica({ Ref: 'R' }, o) }), ['QS-RDS-02'], JSON.stringify(o));
+    assert.deepEqual(failed({ ...good, Rep: replica({ Ref: 'R' }, { ...o, DBParameterGroupName: { Ref: 'G' } }) }), []);
+  }
+  assert.deepEqual(failed({ ...good, Rep: replica({ Ref: 'R' }, { UseLatestRestorableTime: false }) }), []);
+  // A replica of a cluster gets the default parameter group, not the one of the cluster.
+  const cluster = { ...good, R: { Type: 'AWS::RDS::DBCluster', Properties: { ...good.R.Properties, PubliclyAccessible: undefined } } };
+  const fromCluster = (o: object) => failed({ ...cluster, Rep: { Type: 'AWS::RDS::DBInstance', Properties: { SourceDBClusterIdentifier: { Ref: 'R' }, PubliclyAccessible: false, ...o } } });
+  assert.deepEqual(fromCluster({}), ['QS-RDS-02']);
+  assert.deepEqual(fromCluster({ DBParameterGroupName: { Ref: 'G' } }), []);
+});
+
+test('Resources inside Fn::ForEach are checked, and unreadable ones are reported', () => {
+  const loop = (SslPolicy: unknown) => ['Name', ['A', 'B'], { 'Listener${Name}': { Type: 'AWS::ElasticLoadBalancingV2::Listener', Properties: { Protocol: 'HTTPS', Port: 443, SslPolicy } } }];
+  assert.deepEqual(ids({ 'Fn::ForEach::L': loop(RES_PQ) }), []);
+  for (const bad of [undefined, { Ref: 'Name' }]) assert.deepEqual(ids({ 'Fn::ForEach::L': loop(bad) }), ['QS-ELB-01']);
+  assert.deepEqual(ids({ 'Fn::ForEach::Outer': ['X', ['1'], { 'Fn::ForEach::L': loop(undefined) }] }), ['QS-ELB-01']);
+  // The same name in two loops must not hide the first one.
+  assert.deepEqual(ids({ 'Fn::ForEach::L': loop(undefined), 'Fn::ForEach::M': loop(RES_PQ) }), ['QS-ELB-01']);
+  // The loop variable is replaced in plain strings, &{}, Ref and Fn::Sub.
+  const each = (list: unknown, Properties: object, extra: object = {}) => ids({ 'Fn::ForEach::L': ['P', list, { 'L&{P}': { Type: 'AWS::ElasticLoadBalancingV2::Listener', Properties }, ...extra }] });
+  const old = 'ELBSecurityPolicy-2016-08';
+  assert.deepEqual(each(['HTTPS'], { Protocol: '${P}', Port: 443, SslPolicy: old }), ['QS-ELB-01']);
+  assert.deepEqual(each({ Ref: 'List' }, { Protocol: '${P}', Port: 443, SslPolicy: old }), ['QS-ELB-01', 'QS-ELB-02']);
+  assert.deepEqual(each([RES_PQ, TLS13_PQ], { Protocol: 'HTTPS', Port: 443, SslPolicy: { Ref: 'P' } }), []);
+  assert.deepEqual(each([RES_PQ, old], { Protocol: 'HTTPS', Port: 443, SslPolicy: { Ref: 'P' } }), ['QS-ELB-01']);
+  for (const list of [['443'], [443], { Ref: 'List' }]) assert.deepEqual(each(list, { Protocol: 'TCP', Port: '${P}' }), ['QS-ELB-05']);
+  const forward = (Ref: unknown) => ({ Protocol: 'TLS', Port: 443, SslPolicy: RES_PQ, DefaultActions: [{ Type: 'forward', TargetGroupArn: { Ref } }] });
+  for (const ref of ['Tg${P}', { 'Fn::Sub': 'Tg${P}' }]) assert.deepEqual(each({ Ref: 'List' }, forward(ref), { 'Tg${P}': { Type: 'AWS::ElasticLoadBalancingV2::TargetGroup', Properties: { Protocol: 'TCP' } } }), ['QS-ELB-03']);
+  const group = { 'Tg${P}': { Type: 'AWS::ElasticLoadBalancingV2::TargetGroup', Properties: { Protocol: 'TCP' } } };
+  for (const ref of ['Tg${P}', { 'Fn::Sub': 'Tg${P}' }]) assert.deepEqual(each(['A', 'B'], forward(ref), group), ['QS-ELB-03']);
+  const odd = { 'Fn::ForEach::Bad': 'x', 'Fn::Transform': { Name: 'AWS::Include' }, N: null, D: { Type: 'AWS::ApiGateway::DomainNameV2' } };
+  assert.equal(evaluateTemplate({ Resources: odd as any }, 't.json').notEvaluated.length, 4);
 });
 
 test('Keys and CAs warn in transition and block in strict', () => {

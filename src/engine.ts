@@ -1,7 +1,7 @@
 import { approvedApiPolicies, approvedElbPolicies } from './policies';
 import { KNOWN_UNCOVERED, RULE_IDS, RULES } from './rules';
 import type {
-  CfnTemplate, Evaluation, Finding, GuardrailOptions, RiskException, RuleContext,
+  CfnResourceJson, CfnTemplate, Evaluation, Finding, GuardrailOptions, RiskException, RuleContext,
 } from './types';
 
 export const EXCEPTION_METADATA_KEY = 'QuantumSafeExceptions';
@@ -31,8 +31,65 @@ export function exceptionProblem(e: RiskException, o: GuardrailOptions = {}): st
   return undefined;
 }
 
+/** Replaces a loop variable. Without a literal value, every string that uses it becomes an unknown. */
+function substitute(node: any, id: string, value?: string): any {
+  if (typeof node === 'string') {
+    if (!node.includes(`\${${id}}`) && !node.includes(`&{${id}}`)) return node;
+    if (value === undefined) return { 'Fn::Sub': node };
+    return node.replaceAll(`\${${id}}`, () => value).replaceAll(`&{${id}}`, () => value.replace(/[^A-Za-z0-9]/g, ''));
+  }
+  if (Array.isArray(node)) return node.map((n) => substitute(n, id, value));
+  if (!node || typeof node !== 'object') return node;
+  if (value !== undefined && node.Ref === id) return value;
+  if (value === undefined) {
+    // Keep references to other resources of the same loop, which are stored under their unexpanded name.
+    const name = (ref: any) => (typeof ref === 'string' ? ref : ref?.['Fn::Sub']);
+    const uses = (ref: any) => typeof name(ref) === 'string' && substitute(name(ref), id) !== name(ref);
+    if (uses(node.Ref)) return { Ref: name(node.Ref) };
+    const att = node['Fn::GetAtt'];
+    if (Array.isArray(att) && uses(att[0])) return { 'Fn::GetAtt': [name(att[0]), ...att.slice(1)] };
+  }
+  const out = Object.fromEntries(Object.entries(node).map(([k, v]) =>
+    [value === undefined ? k : substitute(k, id, value), substitute(v, id, value)]));
+  const text = out['Fn::Sub'];
+  return value !== undefined && typeof text === 'string' && !text.includes('${') ? text : out;
+}
+
+/**
+ * Expands each Fn::ForEach. If its list is not written out in the template, the body is read once and
+ * values that use the loop variable are unknown, so the rules fail closed. Anything that is not a
+ * readable resource, such as an AWS::Include transform, is returned in `unreadable`.
+ */
+function readResources(source: Record<string, any>) {
+  const resources: Record<string, CfnResourceJson> = {};
+  const unreadable: { logicalId: string; resourceType: string }[] = [];
+  // Two unexpanded loops may use the same name, and neither may hide the other.
+  const add = (id: string, value: CfnResourceJson) => {
+    let name = id;
+    for (let n = 2; Object.hasOwn(resources, name); n++) name = `${id}#${n}`;
+    resources[name] = value;
+  };
+  for (const [id, value] of Object.entries(source)) {
+    const isLoop = id.startsWith('Fn::ForEach');
+    const [variable, list, body] = isLoop && Array.isArray(value) ? value : [];
+    if (typeof variable === 'string' && body && typeof body === 'object') {
+      const values: unknown[] = Array.isArray(list) ? list : [undefined];
+      for (const v of values) {
+        const inner = readResources(substitute(body, variable, typeof v === 'string' || typeof v === 'number' ? String(v) : undefined));
+        Object.entries(inner.resources).forEach(([k, r]) => add(k, r));
+        unreadable.push(...inner.unreadable);
+      }
+    } else if (!isLoop && value && typeof value === 'object' && typeof value.Type === 'string') {
+      add(id, value);
+    } else {
+      unreadable.push({ logicalId: id, resourceType: id.startsWith('Fn::') ? id.split('::').slice(0, 2).join('::') : 'unknown type' });
+    }
+  }
+  return { resources, unreadable };
+}
+
 export function evaluateTemplate(template: CfnTemplate, templatePath: string, o: GuardrailOptions = {}): Evaluation {
-  const resources = template.Resources ?? {};
+  const { resources, unreadable } = readResources(template.Resources ?? {});
   const mode = o.mode ?? 'transition';
   const ctx: RuleContext = {
     mode,
@@ -46,7 +103,7 @@ export function evaluateTemplate(template: CfnTemplate, templatePath: string, o:
     },
   };
   const findings: Finding[] = [];
-  const notEvaluated: Evaluation['notEvaluated'] = [];
+  const notEvaluated: Evaluation['notEvaluated'] = unreadable.map((u) => ({ ...u, templatePath }));
   let checks = 0;
 
   for (const [logicalId, resource] of Object.entries(resources)) {

@@ -62,10 +62,10 @@ To check templates that did not come from CDK, run `npx quantum-safe-check [--st
 | QS-ELB-02 | HTTP listeners and their rules only redirect to HTTPS | SC-8, CM-7 |
 | QS-ELB-03 | HTTPS or TLS to targets | SC-8, SC-8(1) |
 | QS-ELB-04 ⚠ | Handshake logging, to see who negotiates ML-KEM | AU-2, AU-12 |
-| QS-ELB-05 ⚠ | Review of TCP pass-through on 443 and 8443 | AC-4, CM-8 |
+| QS-ELB-05 ⚠ | Review of TCP and QUIC pass-through on 443 and 8443 | AC-4, CM-8 |
 | QS-ELB-06 | No Classic Load Balancers | SC-13, CM-7 |
 | **Public endpoints** | | |
-| QS-CF-01 | CloudFront minimum of `TLSv1.2_2025` or `TLSv1.3_2025` | SC-8(1), SC-13 |
+| QS-CF-01 | A custom CloudFront certificate with a minimum of `TLSv1.2_2025` or `TLSv1.3_2025` | SC-8(1), SC-13 |
 | QS-CF-02 | No plaintext from viewers or to origins | SC-7, SC-8 |
 | QS-APIGW-01 | Post-quantum policy on REST APIs and their domains | SC-8(1), SC-12, SC-13 |
 | QS-APIGW-02 | A recorded exception for HTTP and WebSocket APIs | SC-13, RA-3 |
@@ -83,9 +83,9 @@ To check templates that did not come from CDK, run `npx quantum-safe-check [--st
 
 **New CDK projects still need an explicit policy.** `cdk init` turns on the feature flag `@aws-cdk/aws-elasticloadbalancingv2:usePostQuantumTlsPolicy`, so a listener without `sslPolicy` gets `ELBSecurityPolicy-TLS13-1-2-PQ-2025-09`. It offers ML-KEM, but QS-ELB-01 rejects it because it keeps CBC cipher suites for TLS 1.2 clients. Set `sslPolicy: SslPolicy.TLS13_12_RES_PQ`. If you need those clients, record an exception or list the policy in `additionalElbPolicies`. Without the flag, the listener gets `ELBSecurityPolicy-2016-08`, which has no ML-KEM at all.
 
-**CNSA 2.0.** The two ALB listener policies `ELBSecurityPolicy-TLS13-1-2-CNSA2-INTEROP2-FIPS-PQ-2026-07` and `ELBSecurityPolicy-TLS13-1-3-CNSA2-INTEROP1-FIPS-PQ-2026-07` are approved on HTTPS listeners. AWS does not document them for Network Load Balancers, so they are rejected on TLS listeners.
+**CNSA 2.0.** The two ALB listener policies `ELBSecurityPolicy-TLS13-1-2-CNSA2-INTEROP2-FIPS-PQ-2026-07` and `ELBSecurityPolicy-TLS13-1-3-CNSA2-INTEROP1-FIPS-PQ-2026-07` are approved on HTTPS listeners. AWS does not document them for Network Load Balancers, so the CDK check rejects them on TLS listeners. The service control policy and the AWS Config rule use one list for both load balancer types, so they allow them on either.
 
-**Unknown means fail.** If a value is missing or is a deploy-time token, the check fails instead of assuming the best. A listener whose protocol is missing or computed is checked as if it could be either HTTPS or HTTP. For CloudFront cache behaviors and origins, both branches of an `Fn::If` are checked.
+**Unknown means fail.** If a value is missing or is a deploy-time token, the check fails instead of assuming the best. A listener whose protocol is missing or computed is checked as if it could be either HTTPS or HTTP. For CloudFront cache behaviors and origins, both branches of an `Fn::If` are checked. `Fn::ForEach` is expanded when its list is written out in the template. Otherwise its resources are checked once, with values that depend on the loop treated as unknown.
 
 ### Modes
 
@@ -170,7 +170,7 @@ In the `Certificate chain` section, check the `PKEY` line of every certificate a
 - **It does not prove that ML-KEM was negotiated.** Clients must support it too. Check the load balancer logs, or `SHOW STATUS` and driver logs for databases.
 - **It cannot force ML-KEM on MySQL-family engines.** The server can require TLS 1.3, but the client's offer decides the group.
 - **It does not make CloudFront-to-origin or API Gateway-to-backend traffic post-quantum.** AWS lists the first as coming soon, and API Gateway uses TLS 1.2 for outbound calls.
-- **It does not follow references to other templates.** A listener rule attached to a listener defined elsewhere is not checked by QS-ELB-02.
+- **It does not follow references to other templates.** A listener rule attached to a listener defined elsewhere is not checked by QS-ELB-02, and a TLS listener that forwards to a target group defined elsewhere is not checked by QS-ELB-03. A read replica or point-in-time restore is checked against its source only if both are in the same template. Otherwise QS-RDS-03 fails, because encryption comes from the source, and you need an exception. For a database restored from a snapshot, `StorageEncrypted` is taken at face value.
 - **It does not cover every service.** Lambda function URLs, AppSync, ElastiCache, RDS Proxy, Redshift, MSK, Transfer Family, VPN and several others are reported as `NOT EVALUATED`, never as passing. Types not on that list are ignored silently.
 - **It has not been deployed.** Tests run against synthesized templates. AWS policy names and minimum versions were checked against AWS documentation in December 2026 and will change.
 

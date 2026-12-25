@@ -75,9 +75,9 @@ Plaintext needs no quantum computer. A PQ listener on 443 protects nothing if po
 
 ### QS-ELB-03: Load balancers re-encrypt to targets
 
-A PQ listener policy selects a PQ policy for the target connection too, but only if that connection uses TLS.
+A PQ listener policy selects a PQ policy for the target connection too, but only if that connection uses TLS. A Network Load Balancer that decrypts TLS and forwards to a TCP target group sends plaintext.
 
-- **Applies to:** `AWS::ElasticLoadBalancingV2::TargetGroup`
+- **Applies to:** `AWS::ElasticLoadBalancingV2::TargetGroup`, `AWS::ElasticLoadBalancingV2::Listener`
 - **Fix:** Set the target group protocol to HTTPS (ALB) or TLS (NLB), and run a TLS stack with ML-KEM support on the target.
 
 ### QS-ELB-04: TLS handshake details are logged
@@ -89,7 +89,7 @@ A PQ policy only offers ML-KEM. The logs show which clients actually negotiate i
 
 ### QS-ELB-05: TLS pass-through is reviewed
 
-With a TCP listener the target owns the handshake, so nothing in the template shows which key exchange is used.
+With a TCP or QUIC listener the target owns the handshake, so nothing in the template shows which key exchange is used.
 
 - **Applies to:** `AWS::ElasticLoadBalancingV2::Listener`
 - **Fix:** Terminate TLS on the NLB with an approved policy, or record an exception naming the ML-KEM capable stack on the target.

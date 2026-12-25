@@ -10,7 +10,7 @@ export interface QuantumSafeGuardrailsProps extends GuardrailOptions {
   readonly evidenceFile?: string;
 }
 
-export const VERSION = '0.2.1';
+export const VERSION = '0.2.2';
 
 /** CDK validation plugin. Reads the final templates, so property overrides and CfnInclude are covered. */
 export class QuantumSafeGuardrails implements IPolicyValidationPlugin {

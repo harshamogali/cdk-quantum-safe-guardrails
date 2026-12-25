@@ -51,9 +51,8 @@ function isGatewayListener(props: Record<string, any>, ctx: RuleContext): boolea
 
 /** Fails closed: a missing value or an unresolved token is a problem, not a pass. */
 function oneOf(path: string, value: unknown, allowed: string[]): Problem[] {
-  return isLiteral(value) && allowed.includes(String(value))
-    ? []
-    : [p(path, `${path} is ${show(value)}. Expected ${allowed.join(' or ')}.`)];
+  const bad = possible(value).filter((v) => !isLiteral(v) || !allowed.includes(String(v)));
+  return bad.length ? [p(path, `${path} is ${show(bad[0])}. Expected ${allowed.join(' or ')}.`)] : [];
 }
 
 function versionAtLeast(version: string, min: number[]): boolean {
@@ -85,11 +84,43 @@ function engineProblem(engine: string, version: string): string | undefined {
   }
 }
 
-const isClusterMember = (props: Record<string, any>) => props.DBClusterIdentifier !== undefined;
+/** Only if it belongs to a cluster on every branch. Otherwise the instance's own settings matter. */
+const isClusterMember = (props: Record<string, any>) => possible(props.DBClusterIdentifier).every((v) => v !== undefined);
+
+/** Finds the resource behind a Ref, a Fn::GetAtt, or an ARN that ends in one, as CDK writes for replicas. */
+function resolveDatabase(value: any, ctx: RuleContext): CfnResourceJson | undefined {
+  const parts = value?.['Fn::Join']?.[1];
+  const target = ctx.resolve(Array.isArray(parts) ? parts[parts.length - 1] : value);
+  return target && /^AWS::RDS::DB(Instance|Cluster)$/.test(target.Type) ? target : undefined;
+}
+
+/**
+ * Read replicas and point-in-time restores take engine, version and encryption from their source. A
+ * same-Region replica of an instance also takes its parameter group, but a restore gets the default one.
+ * A source in the same template is always in the same Region.
+ */
+function withSource(props: Record<string, any>, ctx: RuleContext, depth = 0): { props: Record<string, any>; note: string } {
+  const own = (key: string) => possible(props[key]).some((v) => v !== undefined);
+  // The last three name a source by resource ID or backup ARN, which a template cannot resolve.
+  const key = ['SourceDBInstanceIdentifier', 'SourceDBClusterIdentifier', 'SourceDbiResourceId',
+    'SourceDbClusterResourceId', 'SourceDBInstanceAutomatedBackupsArn'].find(own);
+  if (!key) return { props, note: '' };
+  const source = depth < 10 && possible(props[key]).length === 1 ? resolveDatabase(props[key], ctx) : undefined;
+  if (!source) return { props, note: ' This database is created from a source that is not in this template, so inherited settings cannot be verified.' };
+  const from = withSource(source.Properties ?? {}, ctx, depth + 1);
+  // Encryption always comes from the source, whatever the replica says.
+  const merged: Record<string, any> = { ...props, StorageEncrypted: from.props.StorageEncrypted };
+  const inherited = ['Engine', 'EngineVersion'];
+  const restore = own('RestoreTime') || possible(props.UseLatestRestorableTime).some((v) => v !== undefined && String(v).toLowerCase() !== 'false');
+  if (source.Type.endsWith('DBInstance') && !restore) inherited.push('DBParameterGroupName');
+  for (const k of inherited) if (!own(k)) merged[k] = from.props[k];
+  return { props: merged, note: from.note };
+}
+
+const withNote = (problems: Problem[], note: string) => problems.map((x) => ({ ...x, message: x.message + note }));
 const sslMode = (v: unknown) => ['1', 'on', 'true'].includes(String(v).toLowerCase());
 
 function databaseParameters(props: Record<string, any>, ctx: RuleContext): Problem[] {
-  if (isClusterMember(props)) return [];
   const key = props.DBClusterParameterGroupName !== undefined ? 'DBClusterParameterGroupName' : 'DBParameterGroupName';
   const group = ctx.resolve(props[key]);
   if (!group) {
@@ -98,6 +129,7 @@ function databaseParameters(props: Record<string, any>, ctx: RuleContext): Probl
   const params: Record<string, unknown> = group.Properties?.Parameters ?? {};
   const strict = ctx.mode === 'strict';
   const out: Problem[] = [];
+  if (!isLiteral(props.Engine)) return [p('Engine', `Engine is ${show(props.Engine)}, so its TLS settings cannot be verified.`)];
   const engine = String(props.Engine);
 
   if (engine.includes('postgres')) {
@@ -137,7 +169,26 @@ function onlySafeHttpActions(actions: any): boolean {
 
 function attribute(props: Record<string, any>, key: string): unknown {
   const list = props.LoadBalancerAttributes;
-  return Array.isArray(list) ? list.find((a: any) => a.Key === key)?.Value : undefined;
+  return Array.isArray(list) ? list.find((a: any) => a?.Key === key)?.Value : undefined;
+}
+
+/** True if both values can be missing at once. Two Fn::If on the same condition are compared branch by branch. */
+function bothMissing(a: any, b: any): boolean {
+  const [x, y] = [a?.['Fn::If'], b?.['Fn::If']];
+  if (Array.isArray(x) && Array.isArray(y) && x.length === 3 && y.length === 3 && x[0] === y[0]) {
+    return bothMissing(x[1], y[1]) || bothMissing(x[2], y[2]);
+  }
+  return possible(a).includes(undefined) && possible(b).includes(undefined);
+}
+
+/** Protocols that hand the TLS handshake to the target. */
+const PASS_THROUGH = ['TCP', 'TCP_UDP', 'QUIC', 'TCP_QUIC'];
+
+function forwardTargets(actions: unknown): unknown[] {
+  return listItems(actions).items.flatMap((a) => [
+    ...possible(a.TargetGroupArn),
+    ...possible(a.ForwardConfig).flatMap((c) => listItems(c?.TargetGroups).items).flatMap((t) => possible(t.TargetGroupArn)),
+  ]).filter((arn) => arn !== undefined);
 }
 
 function originProblems(path: string, protocol: unknown, tls: unknown): Problem[] {
@@ -197,18 +248,26 @@ export const RULES: Rule[] = [
   {
     id: 'QS-ELB-03',
     title: 'Load balancers re-encrypt to targets',
-    resourceTypes: ['AWS::ElasticLoadBalancingV2::TargetGroup'],
+    resourceTypes: ['AWS::ElasticLoadBalancingV2::TargetGroup', 'AWS::ElasticLoadBalancingV2::Listener'],
     severity: 'error',
     fix: 'Set the target group protocol to HTTPS (ALB) or TLS (NLB), and run a TLS stack with ML-KEM support on the target.',
     nist: {
       sp80053: ['SC-8', 'SC-8(1)'],
       csf: ['PR.DS-02'],
       publications: [FIPS203, TLS],
-      rationale: 'A PQ listener policy selects a PQ policy for the target connection too, but only if that connection uses TLS.',
+      rationale: 'A PQ listener policy selects a PQ policy for the target connection too, but only if that connection uses TLS. A Network Load Balancer that decrypts TLS and forwards to a TCP target group sends plaintext.',
     },
-    check: (props) => {
-      if (props.TargetType === 'lambda' || ['HTTPS', 'TLS'].includes(props.Protocol)) return [];
-      // TCP and UDP groups are pass-through and handled by QS-ELB-05.
+    check: (props, ctx, resource) => {
+      if (resource.Type.endsWith('::Listener')) {
+        if (isGatewayListener(props, ctx) || !mayBe(props.Protocol, ['TLS'])) return [];
+        const plain = forwardTargets(props.DefaultActions).some((arn) =>
+          possible(ctx.resolve(arn)?.Properties?.Protocol).some((v) => PASS_THROUGH.includes(v)));
+        return plain
+          ? [p('DefaultActions', 'A TLS listener decrypts traffic and forwards it to a TCP target group, so it reaches the target unencrypted. Use a TLS target group.')]
+          : [];
+      }
+      if (props.TargetType === 'lambda' || possible(props.Protocol).every((v) => ['HTTPS', 'TLS'].includes(v))) return [];
+      // Pass-through groups are fine behind a pass-through listener. The listener checks cover them.
       if (['TCP', 'UDP', 'TCP_UDP', 'QUIC', 'TCP_QUIC', 'GENEVE'].includes(props.Protocol)) return [];
       return [p('Protocol', `Target group protocol is ${show(props.Protocol)}. Traffic to targets must use HTTPS or TLS.`)];
     },
@@ -243,11 +302,12 @@ export const RULES: Rule[] = [
       sp80053: ['SC-8(1)', 'AC-4', 'CM-8'],
       csf: ['PR.DS-02', 'ID.AM-02'],
       publications: [FIPS203],
-      rationale: 'With a TCP listener the target owns the handshake, so nothing in the template shows which key exchange is used.',
+      rationale: 'With a TCP or QUIC listener the target owns the handshake, so nothing in the template shows which key exchange is used.',
     },
     check: (props) =>
-      ['TCP', 'TCP_UDP'].includes(props.Protocol) && mayBe(props.Port, ['443', '8443'])
-        ? [p('Protocol', `${props.Protocol} on port ${isLiteral(props.Port) ? props.Port : '(unknown)'} passes TLS through, so its key exchange cannot be verified here.`)]
+      // An unknown protocol is already reported by QS-ELB-01.
+      possible(props.Protocol).some((v) => PASS_THROUGH.includes(v)) && mayBe(props.Port, ['443', '8443'])
+        ? [p('Protocol', `${possible(props.Protocol).find((v) => PASS_THROUGH.includes(v))} on port ${isLiteral(props.Port) ? props.Port : '(unknown)'} passes TLS through, so its key exchange cannot be verified here.`)]
         : [],
   },
   {
@@ -277,9 +337,17 @@ export const RULES: Rule[] = [
       rationale: 'CloudFront offers hybrid ML-KEM by default, but only on TLS 1.3. The minimum version decides how weak the fallback can be. The default *.cloudfront.net certificate does not let you set it.',
     },
     check: (props, ctx) => {
-      const cert = props.DistributionConfig?.ViewerCertificate;
-      return oneOf('DistributionConfig/ViewerCertificate/MinimumProtocolVersion', cert?.MinimumProtocolVersion,
-        ctx.mode === 'strict' ? ['TLSv1.3_2025'] : ['TLSv1.2_2025', 'TLSv1.3_2025']);
+      const path = 'DistributionConfig/ViewerCertificate';
+      const allowed = ctx.mode === 'strict' ? ['TLSv1.3_2025'] : ['TLSv1.2_2025', 'TLSv1.3_2025'];
+      for (const cert of possible(props.DistributionConfig?.ViewerCertificate)) {
+        const usesDefault = possible(cert?.CloudFrontDefaultCertificate).some((v) => v !== undefined && String(v).toLowerCase() !== 'false');
+        if (usesDefault || bothMissing(cert?.AcmCertificateArn, cert?.IamCertificateId)) {
+          return [p(path, `The default CloudFront certificate is or may be in use. CloudFront then applies TLSv1 and ignores MinimumProtocolVersion. Use a custom certificate with ${allowed.join(' or ')}.`)];
+        }
+        const out = oneOf(`${path}/MinimumProtocolVersion`, cert.MinimumProtocolVersion, allowed);
+        if (out.length) return out;
+      }
+      return [];
     },
   },
   {
@@ -308,6 +376,9 @@ export const RULES: Rule[] = [
       if (behaviors.unknown) out.push(unreadable('CacheBehaviors'));
       behaviors.items.forEach((b, i) =>
         out.push(...oneOf(`DistributionConfig/CacheBehaviors/${i}/ViewerProtocolPolicy`, b.ViewerProtocolPolicy, viewer)));
+      for (const c of possible(config.CustomOrigin)) {
+        if (c) out.push(...originProblems('DistributionConfig/CustomOrigin', c.OriginProtocolPolicy, c.OriginSSLProtocols));
+      }
       const origins = listItems(config.Origins);
       if (origins.unknown) out.push(unreadable('Origins'));
       origins.items.forEach((o, i) => {
@@ -372,10 +443,11 @@ export const RULES: Rule[] = [
       publications: [FIPS203, TRANSITION],
       rationale: 'Older engines cannot negotiate ML-KEM whatever their parameters say. Pinning a full version keeps the baseline provable.',
     },
-    check: (props) => {
-      if (isClusterMember(props)) return [];
+    check: (own, ctx) => {
+      if (isClusterMember(own)) return [];
+      const { props, note } = withSource(own, ctx);
       if (!isLiteral(props.Engine) || !isLiteral(props.EngineVersion)) {
-        return [p('EngineVersion', `Engine is ${show(props.Engine)} and EngineVersion is ${show(props.EngineVersion)}. Pin both.`)];
+        return [p('EngineVersion', `Engine is ${show(props.Engine)} and EngineVersion is ${show(props.EngineVersion)}. Pin both.${note}`)];
       }
       const problem = engineProblem(String(props.Engine), String(props.EngineVersion));
       return problem ? [p('EngineVersion', `${props.Engine} ${props.EngineVersion} ${problem}.`)] : [];
@@ -393,7 +465,11 @@ export const RULES: Rule[] = [
       publications: [FIPS203, KEM, TLS],
       rationale: 'PostgreSQL 18 on RDS supports ML-KEM but its default ssl_groups is classical only. MySQL engines pick from what the client offers, so there the server can require TLS 1.3 but not ML-KEM.',
     },
-    check: (props, ctx) => databaseParameters(props, ctx),
+    check: (own, ctx) => {
+      if (isClusterMember(own)) return [];
+      const { props, note } = withSource(own, ctx);
+      return withNote(databaseParameters(props, ctx), note);
+    },
   },
   {
     id: 'QS-RDS-03',
@@ -407,10 +483,12 @@ export const RULES: Rule[] = [
       publications: [TRANSITION],
       rationale: 'RDS encrypts storage with AES-256, which is not broken by known quantum attacks. Keeping the endpoint private reduces who can record sessions for later decryption.',
     },
-    check: (props, _ctx, resource) => {
+    check: (props, ctx, resource) => {
       const out: Problem[] = [];
-      if (!isClusterMember(props) && !isTrue(props.StorageEncrypted)) {
-        out.push(p('StorageEncrypted', `StorageEncrypted is ${show(props.StorageEncrypted)}.`));
+      const source = withSource(props, ctx);
+      const encrypted = source.props.StorageEncrypted;
+      if (!isClusterMember(props) && (source.note || !isTrue(encrypted))) {
+        out.push(p('StorageEncrypted', source.note ? `Encryption is inherited.${source.note}` : `StorageEncrypted is ${show(encrypted)}.`));
       }
       const publicValue = props.PubliclyAccessible;
       const isInstance = resource.Type.endsWith('DBInstance');
@@ -460,10 +538,11 @@ export const RULE_IDS = RULES.map((r) => r.id);
 
 /** Endpoint or key-holding types with no rule. Listed so that silence is never mistaken for a pass. */
 export const KNOWN_UNCOVERED = new Set([
-  'AWS::AppSync::GraphQLApi', 'AWS::DocDB::DBCluster', 'AWS::EC2::VPNConnection', 'AWS::EKS::Cluster',
+  'AWS::ApiGateway::DomainNameV2', 'AWS::AppSync::GraphQLApi', 'AWS::DocDB::DBCluster', 'AWS::EC2::VPNConnection', 'AWS::EKS::Cluster',
   'AWS::ElastiCache::ReplicationGroup', 'AWS::ElastiCache::ServerlessCache', 'AWS::GlobalAccelerator::Accelerator',
   'AWS::IoT::DomainConfiguration', 'AWS::Lambda::Url', 'AWS::MSK::Cluster', 'AWS::Neptune::DBCluster',
-  'AWS::OpenSearchService::Domain', 'AWS::RDS::DBProxy', 'AWS::Redshift::Cluster', 'AWS::Transfer::Server',
+  'AWS::OpenSearchService::Domain', 'AWS::RDS::DBProxy', 'AWS::Redshift::Cluster',
+  'AWS::Serverless::Api', 'AWS::Serverless::HttpApi', 'AWS::Transfer::Server',
 ]);
 
 export type { CfnResourceJson };
