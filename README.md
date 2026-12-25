@@ -157,7 +157,7 @@ From that date, [Chrome plans to block](https://groups.google.com/a/ccadb.org/g/
 openssl s_client -connect www.example.com:443 -servername www.example.com -showcerts </dev/null
 ```
 
-In the `Certificate chain` section, look for `id-ecPublicKey, 256 (bit)` on any certificate after number 0. Servers usually leave out the root, so check that separately.
+In the `Certificate chain` section, check the `PKEY` line of every certificate after number 0. P-256 appears as `prime256v1`, or as `id-ecPublicKey, 256 (bit)` in older OpenSSL versions. Servers usually leave out the root, so check that separately.
 
 ## What this does not do
 
