@@ -140,7 +140,24 @@ Ready-made SCP JSON is in [policies/](policies). The SCP has two statements: one
 
 IR 8547 (final, October 2026) also notes earlier US federal deadlines under OMB M-26-15: high value assets and high impact systems must use post-quantum key establishment by December 31, 2030, and post-quantum signatures by December 31, 2031.
 
+> **Expect earlier dates.** On December 3, 2026, NIST said it [remains confident in its post-quantum standards](https://www.nist.gov/pqc/nist-statement-implications-recent-research-cryptographic-security), urged organizations to "aggressively accelerate" their transition, and said it will soon release a "more aggressive deprecation timeline" for quantum-vulnerable encryption. Treat 2030 and 2035 as the latest dates, not as targets.
+
 The mapping is the author's interpretation, not a NIST publication, and it is not a compliance claim. For FIPS 140 purposes, a FIPS-named TLS policy is only part of the picture.
+
+## Check your certificate chains before March 15, 2027
+
+From that date, [Chrome plans to block](https://groups.google.com/a/ccadb.org/g/public/c/E4M_IG6VT_o) public TLS certificates if any CA certificate in the chain, root or intermediate, has an ECDSA P-256 key. This applies to certificates that were already issued.
+
+- **Not affected:** P-256 keys in your own (leaf) certificate, and [private CAs that are trusted locally](https://blog.google/security/keeping-https-connections-safe-in-chrome/).
+- **What to do:** if a CA in your chain uses P-256, ask your CA or hosting provider for a replacement. Chrome recommends that CAs use P-384, or RSA of at least 3072 bits. Neither is post-quantum.
+
+**These guardrails do not check this.** A template refers to a certificate by ARN and does not show its chain. To look at the chain an endpoint serves:
+
+```bash
+openssl s_client -connect www.example.com:443 -servername www.example.com -showcerts </dev/null
+```
+
+In the `Certificate chain` section, look for `id-ecPublicKey, 256 (bit)` on any certificate after number 0. Servers usually leave out the root, so check that separately.
 
 ## What this does not do
 
