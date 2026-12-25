@@ -1,4 +1,4 @@
-import { HYBRID_GROUPS } from './policies';
+import { ALB_ONLY_POLICIES, CDK_FLAG_POLICY, HYBRID_GROUPS } from './policies';
 import type { CfnResourceJson, Problem, Rule, RuleContext } from './types';
 
 const FIPS203 = 'FIPS 203';
@@ -12,6 +12,42 @@ const isLiteral = (v: unknown) => ['string', 'number', 'boolean'].includes(typeo
 const isTrue = (v: unknown) => String(v).toLowerCase() === 'true';
 const show = (v: unknown) =>
   v === undefined ? 'not set' : isLiteral(v) ? `'${v}'` : 'not known at synth time, so it cannot be verified';
+
+const isNoValue = (v: any) => v === undefined || v === null || v?.Ref === 'AWS::NoValue';
+
+/** Every value a property can take: both branches of each Fn::If, with AWS::NoValue as undefined. */
+function possible(value: any): any[] {
+  const branches = value?.['Fn::If'];
+  if (Array.isArray(branches) && branches.length === 3) return [...possible(branches[1]), ...possible(branches[2])];
+  return [isNoValue(value) ? undefined : value];
+}
+
+/** True unless the template proves that the value is outside the list. */
+const mayBe = (value: unknown, list: string[]) =>
+  possible(value).some((v) => !isLiteral(v) || list.includes(String(v)));
+
+/** Flattens a list that may contain Fn::If. `unknown` is set when part of it cannot be read. */
+function listItems(value: unknown): { items: any[]; unknown: boolean } {
+  const items: any[] = [];
+  let unknown = false;
+  for (const list of possible(value)) {
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) { unknown = true; continue; }
+    for (const item of list.flatMap(possible)) {
+      if (item === undefined) continue;
+      if (typeof item !== 'object' || Object.keys(item).some((k) => k === 'Ref' || k.startsWith('Fn::'))) unknown = true;
+      else items.push(item);
+    }
+  }
+  return { items, unknown };
+}
+
+/** Gateway Load Balancer listeners carry no TLS, and are the only ones that take neither a protocol nor a port. */
+function isGatewayListener(props: Record<string, any>, ctx: RuleContext): boolean {
+  if (props.Protocol !== undefined) return false;
+  const lb = ctx.resolve(props.LoadBalancerArn);
+  return lb ? lb.Properties?.Type === 'gateway' : props.LoadBalancerArn !== undefined && props.Port === undefined;
+}
 
 /** Fails closed: a missing value or an unresolved token is a problem, not a pass. */
 function oneOf(path: string, value: unknown, allowed: string[]): Problem[] {
@@ -96,7 +132,7 @@ function databaseParameters(props: Record<string, any>, ctx: RuleContext): Probl
 
 function onlySafeHttpActions(actions: any): boolean {
   return Array.isArray(actions) && actions.length > 0 && actions.every((a) =>
-    (a.Type === 'redirect' && a.RedirectConfig?.Protocol === 'HTTPS') || a.Type === 'fixed-response');
+    (a?.Type === 'redirect' && a.RedirectConfig?.Protocol === 'HTTPS') || a?.Type === 'fixed-response');
 }
 
 function attribute(props: Record<string, any>, key: string): unknown {
@@ -123,10 +159,17 @@ export const RULES: Rule[] = [
       sp80053: ['SC-8', 'SC-8(1)', 'SC-12', 'SC-13', 'CM-6'],
       csf: ['PR.DS-02', 'PR.PS-01'],
       publications: [FIPS203, KEM, TLS, TRANSITION],
-      rationale: 'Key establishment is what an attacker who records traffic today would break later. The policy must be explicit because CDK and CloudFormation otherwise fall back to ELBSecurityPolicy-2016-08.',
+      rationale: 'Key establishment is what an attacker who records traffic today would break later. The policy must be explicit because the default depends on the tool. CloudFormation, and CDK apps without the usePostQuantumTlsPolicy feature flag, get ELBSecurityPolicy-2016-08. With the flag, which new CDK projects enable, CDK sets ELBSecurityPolicy-TLS13-1-2-PQ-2025-09, which offers ML-KEM but still accepts CBC cipher suites on TLS 1.2.',
     },
-    check: (props, ctx) =>
-      ['HTTPS', 'TLS'].includes(props.Protocol) ? oneOf('SslPolicy', props.SslPolicy, ctx.elbPolicies) : [],
+    check: (props, ctx) => {
+      if (isGatewayListener(props, ctx) || !mayBe(props.Protocol, ['HTTPS', 'TLS'])) return [];
+      const allowed = mayBe(props.Protocol, ['TLS']) ? ctx.elbPolicies.filter((n) => !ALB_ONLY_POLICIES.includes(n)) : ctx.elbPolicies;
+      const why = [
+        isLiteral(props.Protocol) ? '' : ` Protocol is ${show(props.Protocol)}, so this listener is treated as a TLS listener.`,
+        props.SslPolicy === CDK_FLAG_POLICY ? ' This policy offers ML-KEM but still accepts CBC on TLS 1.2. CDK sets it when the usePostQuantumTlsPolicy feature flag is on and sslPolicy is omitted.' : '',
+      ].join('');
+      return oneOf('SslPolicy', props.SslPolicy, allowed).map((x) => ({ ...x, message: x.message + why }));
+    },
   },
   {
     id: 'QS-ELB-02',
@@ -143,11 +186,12 @@ export const RULES: Rule[] = [
     check: (props, ctx, resource) => {
       const isRule = resource.Type.endsWith('ListenerRule');
       const listener = isRule ? ctx.resolve(props.ListenerArn)?.Properties : props;
-      if (listener?.Protocol !== 'HTTP') return [];
+      // A rule on a listener from another template cannot be looked up; see the README.
+      if (!listener || isGatewayListener(listener, ctx) || !mayBe(listener.Protocol, ['HTTP'])) return [];
       const path = isRule ? 'Actions' : 'DefaultActions';
       return onlySafeHttpActions(props[path])
         ? []
-        : [p(path, 'An HTTP listener forwards traffic. It may only redirect to HTTPS or return a fixed response.')];
+        : [p(path, `${listener.Protocol === 'HTTP' ? 'An HTTP listener' : `Listener protocol is ${show(listener.Protocol)}. It may be HTTP, and it`} forwards traffic. HTTP may only redirect to HTTPS or return a fixed response.`)];
     },
   },
   {
@@ -183,6 +227,7 @@ export const RULES: Rule[] = [
     },
     check: (props) => {
       const type = props.Type ?? 'application';
+      if (!isLiteral(type)) return [p('Type', `Load balancer type is ${show(type)}, so its logging cannot be checked.`)];
       if (type !== 'application' && type !== 'network') return [];
       const key = type === 'application' ? 'connection_logs.s3.enabled' : 'access_logs.s3.enabled';
       return isTrue(attribute(props, key)) ? [] : [p('LoadBalancerAttributes', `${key} is not true.`)];
@@ -201,8 +246,8 @@ export const RULES: Rule[] = [
       rationale: 'With a TCP listener the target owns the handshake, so nothing in the template shows which key exchange is used.',
     },
     check: (props) =>
-      ['TCP', 'TCP_UDP'].includes(props.Protocol) && [443, 8443].includes(Number(props.Port))
-        ? [p('Protocol', `${props.Protocol} on port ${props.Port} passes TLS through, so its key exchange cannot be verified here.`)]
+      ['TCP', 'TCP_UDP'].includes(props.Protocol) && mayBe(props.Port, ['443', '8443'])
+        ? [p('Protocol', `${props.Protocol} on port ${isLiteral(props.Port) ? props.Port : '(unknown)'} passes TLS through, so its key exchange cannot be verified here.`)]
         : [],
   },
   {
@@ -258,11 +303,17 @@ export const RULES: Rule[] = [
       const viewer = ['redirect-to-https', 'https-only'];
       const out = oneOf('DistributionConfig/DefaultCacheBehavior/ViewerProtocolPolicy',
         config.DefaultCacheBehavior?.ViewerProtocolPolicy, viewer);
-      (config.CacheBehaviors ?? []).forEach((b: any, i: number) =>
+      const unreadable = (path: string) => p(`DistributionConfig/${path}`, `Part of ${path} is not known at synth time, so it cannot be verified.`);
+      const behaviors = listItems(config.CacheBehaviors);
+      if (behaviors.unknown) out.push(unreadable('CacheBehaviors'));
+      behaviors.items.forEach((b, i) =>
         out.push(...oneOf(`DistributionConfig/CacheBehaviors/${i}/ViewerProtocolPolicy`, b.ViewerProtocolPolicy, viewer)));
-      (config.Origins ?? []).forEach((o: any, i: number) => {
-        const c = o.CustomOriginConfig;
-        if (c) out.push(...originProblems(`DistributionConfig/Origins/${i}/CustomOriginConfig`, c.OriginProtocolPolicy, c.OriginSSLProtocols));
+      const origins = listItems(config.Origins);
+      if (origins.unknown) out.push(unreadable('Origins'));
+      origins.items.forEach((o, i) => {
+        for (const c of possible(o.CustomOriginConfig)) {
+          if (c) out.push(...originProblems(`DistributionConfig/Origins/${i}/CustomOriginConfig`, c.OriginProtocolPolicy, c.OriginSSLProtocols));
+        }
       });
       return out;
     },

@@ -42,6 +42,56 @@ test('QS-ELB-02 blocks HTTP forwarding, including through listener rules', () =>
   assert.deepEqual(ids(hidden), ['QS-ELB-02']);
 });
 
+const CFN_IF = (yes: unknown, no: unknown = { Ref: 'AWS::NoValue' }) => ({ 'Fn::If': ['Cond', yes, no] });
+
+test('Listeners with a missing or computed protocol fail closed', () => {
+  const forward = [{ Type: 'forward' }];
+  const redirect = [{ Type: 'redirect', RedirectConfig: { Protocol: 'HTTPS' } }];
+  for (const Protocol of [undefined, { Ref: 'Param' }, CFN_IF('HTTPS', 'HTTP')]) {
+    const l = (o: object) => ids(listener({ LoadBalancerArn: 'arn', Port: 443, Protocol, ...o }));
+    assert.deepEqual(l({ DefaultActions: forward }), ['QS-ELB-01', 'QS-ELB-02'], JSON.stringify(Protocol));
+    assert.deepEqual(l({ DefaultActions: forward, SslPolicy: RES_PQ }), ['QS-ELB-02']);
+    assert.deepEqual(l({ DefaultActions: redirect, SslPolicy: RES_PQ }), []);
+  }
+  assert.match(run(listener({ Port: 443 }))[0].message, /Protocol is not set/);
+  // Both branches are known, so only the rule that applies to them reports.
+  assert.deepEqual(ids(listener({ Port: 443, Protocol: CFN_IF('HTTPS', 'TLS'), DefaultActions: forward })), ['QS-ELB-01']);
+  assert.deepEqual(ids(listener({ Port: 5432, Protocol: CFN_IF('TCP', 'UDP'), DefaultActions: forward })), []);
+  const rule = {
+    ...listener({ Port: 443, Protocol: { Ref: 'Param' }, SslPolicy: RES_PQ, DefaultActions: redirect }),
+    Rule: { Type: 'AWS::ElasticLoadBalancingV2::ListenerRule', Properties: { ListenerArn: { Ref: 'R' }, Actions: forward } },
+  };
+  assert.deepEqual(run(rule).map((f) => f.logicalId), ['Rule']);
+  assert.deepEqual(ids(listener({ Protocol: 'TCP', Port: { Ref: 'Param' } })), ['QS-ELB-05']);
+  assert.deepEqual(ids({ R: { Type: 'AWS::ElasticLoadBalancingV2::LoadBalancer', Properties: { Type: { Ref: 'Param' } } } }), ['QS-ELB-04']);
+});
+
+test('Gateway Load Balancer listeners need no protocol', () => {
+  const on = (Type: string, o: object = {}) => ids({
+    LB: { Type: 'AWS::ElasticLoadBalancingV2::LoadBalancer', Properties: { Type } },
+    ...listener({ LoadBalancerArn: { Ref: 'LB' }, DefaultActions: [{ Type: 'forward' }], ...o }),
+  }).filter((id) => id !== 'QS-ELB-04');
+  assert.deepEqual(on('gateway'), []);
+  assert.deepEqual(on('application'), ['QS-ELB-01', 'QS-ELB-02']);
+  assert.deepEqual(ids(listener({ LoadBalancerArn: 'arn', DefaultActions: [{ Type: 'forward' }] })), []);
+  assert.deepEqual(ids(listener({})), ['QS-ELB-01', 'QS-ELB-02']);
+});
+
+test('CNSA 2.0 interop policies are approved for ALB listeners only', () => {
+  const tls12 = 'ELBSecurityPolicy-TLS13-1-2-CNSA2-INTEROP2-FIPS-PQ-2026-07';
+  const tls13 = 'ELBSecurityPolicy-TLS13-1-3-CNSA2-INTEROP1-FIPS-PQ-2026-07';
+  for (const policy of [tls12, tls13]) {
+    assert.deepEqual(ids(https(policy)), []);
+    assert.deepEqual(ids(https(policy), { fips: true }), []);
+    assert.deepEqual(ids(listener({ Protocol: 'TLS', Port: 443, SslPolicy: policy })), ['QS-ELB-01']);
+    assert.ok(JSON.stringify(listenerScp()).includes(policy));
+  }
+  assert.deepEqual(ids(https(tls12), { mode: 'strict' }), ['QS-ELB-01']);
+  assert.deepEqual(ids(https(tls13), { mode: 'strict' }), []);
+  // Backend-only policy: AWS does not allow it on a listener.
+  assert.deepEqual(ids(https('ELBSecurityPolicy-TLS13-1-2-CNSA2-INTEROP3-FIPS-PQ-2026-07')), ['QS-ELB-01']);
+});
+
 test('QS-ELB-03 to 06', () => {
   const tg = (Properties: object) => ids({ R: { Type: 'AWS::ElasticLoadBalancingV2::TargetGroup', Properties } });
   assert.deepEqual(tg({ Protocol: 'HTTPS' }), []);
@@ -73,6 +123,26 @@ test('CloudFront', () => {
   const noCert = dist();
   delete (noCert.R.Properties.DistributionConfig as any).ViewerCertificate;
   assert.deepEqual(ids(noCert), ['QS-CF-01']);
+});
+
+test('CloudFront conditions are checked on both branches', () => {
+  const good = { ViewerProtocolPolicy: 'https-only' };
+  const bad = { ViewerProtocolPolicy: 'allow-all' };
+  const custom = (OriginProtocolPolicy: string) => ({ OriginProtocolPolicy, OriginSSLProtocols: ['TLSv1.2'] });
+  const dist = (o: object) => ids({ R: { Type: 'AWS::CloudFront::Distribution', Properties: { DistributionConfig: {
+    ViewerCertificate: { MinimumProtocolVersion: 'TLSv1.2_2025' }, DefaultCacheBehavior: good, ...o } } } });
+  for (const CacheBehaviors of [CFN_IF([good]), [CFN_IF(good)], CFN_IF([good], CFN_IF([], [good])), { Ref: 'AWS::NoValue' }]) {
+    assert.deepEqual(dist({ CacheBehaviors }), [], JSON.stringify(CacheBehaviors));
+  }
+  for (const CacheBehaviors of [CFN_IF([bad]), CFN_IF([good], [bad]), [good, CFN_IF(bad)], { Ref: 'Param' }, [{ 'Fn::FindInMap': ['a', 'b', 'c'] }], [CFN_IF(good, { Ref: 'Param' })]]) {
+    assert.deepEqual(dist({ CacheBehaviors }), ['QS-CF-02'], JSON.stringify(CacheBehaviors));
+  }
+  for (const Origins of [CFN_IF([{ S3OriginConfig: {} }]), [{ CustomOriginConfig: CFN_IF(custom('https-only')) }]]) {
+    assert.deepEqual(dist({ Origins }), [], JSON.stringify(Origins));
+  }
+  for (const Origins of [CFN_IF([{ CustomOriginConfig: custom('http-only') }]), [{ CustomOriginConfig: CFN_IF(custom('https-only'), custom('http-only')) }], { Ref: 'Param' }]) {
+    assert.deepEqual(dist({ Origins }), ['QS-CF-02'], JSON.stringify(Origins));
+  }
 });
 
 test('API Gateway', () => {

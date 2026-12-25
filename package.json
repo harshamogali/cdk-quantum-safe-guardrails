@@ -1,6 +1,6 @@
 {
   "name": "cdk-quantum-safe-guardrails",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Post-quantum TLS guardrails for AWS CDK: fail synth on quantum-vulnerable load balancers, databases, public endpoints and keys, mapped to NIST.",
   "license": "Apache-2.0",
   "repository": { "type": "git", "url": "git+https://github.com/harshamogali/cdk-quantum-safe-guardrails.git" },

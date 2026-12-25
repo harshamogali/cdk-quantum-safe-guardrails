@@ -81,7 +81,11 @@ To check templates that did not come from CDK, run `npx quantum-safe-check [--st
 
 **"PQ" in a policy name is not enough.** `ELBSecurityPolicy-TLS13-1-2-Ext2-PQ-2025-09`, for example, offers ML-KEM but still accepts CBC, SHA-1 and static RSA. Only policies limited to TLS 1.3, plus TLS 1.2 with ECDHE and AES-GCM, are approved.
 
-**Unknown means fail.** If a value is missing or is a deploy-time token, the check fails instead of assuming the best.
+**New CDK projects still need an explicit policy.** `cdk init` turns on the feature flag `@aws-cdk/aws-elasticloadbalancingv2:usePostQuantumTlsPolicy`, so a listener without `sslPolicy` gets `ELBSecurityPolicy-TLS13-1-2-PQ-2025-09`. It offers ML-KEM, but QS-ELB-01 rejects it because it keeps CBC cipher suites for TLS 1.2 clients. Set `sslPolicy: SslPolicy.TLS13_12_RES_PQ`. If you need those clients, record an exception or list the policy in `additionalElbPolicies`. Without the flag, the listener gets `ELBSecurityPolicy-2016-08`, which has no ML-KEM at all.
+
+**CNSA 2.0.** The two ALB listener policies `ELBSecurityPolicy-TLS13-1-2-CNSA2-INTEROP2-FIPS-PQ-2026-07` and `ELBSecurityPolicy-TLS13-1-3-CNSA2-INTEROP1-FIPS-PQ-2026-07` are approved on HTTPS listeners. AWS does not document them for Network Load Balancers, so they are rejected on TLS listeners.
+
+**Unknown means fail.** If a value is missing or is a deploy-time token, the check fails instead of assuming the best. A listener whose protocol is missing or computed is checked as if it could be either HTTPS or HTTP. For CloudFront cache behaviors and origins, both branches of an `Fn::If` are checked.
 
 ### Modes
 
@@ -92,6 +96,8 @@ To check templates that did not come from CDK, run `npx quantum-safe-check [--st
 | Warnings | Reported | Block |
 
 API Gateway has no policy that is both TLS 1.3-only and post-quantum, so its REST policy is the same in both modes. Set `fips: true` to accept only FIPS policy variants on load balancers and API Gateway.
+
+Strict mode does not force ML-KEM on load balancers. Every post-quantum policy AWS offers there also lists a classical group, so older clients still get a classical connection.
 
 ## Exceptions
 
@@ -164,6 +170,7 @@ In the `Certificate chain` section, check the `PKEY` line of every certificate a
 - **It does not prove that ML-KEM was negotiated.** Clients must support it too. Check the load balancer logs, or `SHOW STATUS` and driver logs for databases.
 - **It cannot force ML-KEM on MySQL-family engines.** The server can require TLS 1.3, but the client's offer decides the group.
 - **It does not make CloudFront-to-origin or API Gateway-to-backend traffic post-quantum.** AWS lists the first as coming soon, and API Gateway uses TLS 1.2 for outbound calls.
+- **It does not follow references to other templates.** A listener rule attached to a listener defined elsewhere is not checked by QS-ELB-02.
 - **It does not cover every service.** Lambda function URLs, AppSync, ElastiCache, RDS Proxy, Redshift, MSK, Transfer Family, VPN and several others are reported as `NOT EVALUATED`, never as passing. Types not on that list are ignored silently.
 - **It has not been deployed.** Tests run against synthesized templates. AWS policy names and minimum versions were checked against AWS documentation in December 2026 and will change.
 

@@ -3,8 +3,9 @@ export type Severity = 'error' | 'warning';
 
 export interface GuardrailOptions {
   /**
-   * transition: hybrid ML-KEM must be offered and preferred; restricted TLS 1.2 fallback is allowed.
+   * transition: ML-KEM key exchange must be offered and preferred; restricted TLS 1.2 fallback is allowed.
    * strict: TLS 1.3 only wherever the service has such a policy, and every warning becomes an error.
+   * Neither mode can require ML-KEM on a load balancer: every AWS policy also lists a classical group.
    * @default 'transition'
    */
   readonly mode?: Mode;

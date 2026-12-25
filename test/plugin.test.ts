@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { App, NestedStack, Stack, Validations, aws_elasticloadbalancingv2 as elbv2, aws_kms as kms } from 'aws-cdk-lib';
+import { App, NestedStack, Stack, Validations, aws_ec2 as ec2, aws_elasticloadbalancingv2 as elbv2, aws_kms as kms } from 'aws-cdk-lib';
 import { acceptRisk, QuantumSafeGuardrails, QuantumSafeListenerScp } from '../src';
 
 const node = (...args: string[]) => spawnSync(process.execPath, args, { encoding: 'utf8' });
@@ -46,6 +46,18 @@ test('property overrides cannot bypass the check', () => {
   assert.equal(synth((s) => listener(s)).passed, true);
   const e = synth((s) => listener(s).addPropertyOverride('SslPolicy', 'ELBSecurityPolicy-2016-08'));
   assert.equal(e.passed, false);
+});
+
+test('the default policy of new CDK projects is rejected, with the reason', () => {
+  const flag = '@aws-cdk/aws-elasticloadbalancingv2:usePostQuantumTlsPolicy';
+  const build = (on: boolean) => synth((s) => {
+    s.node.setContext(flag, on);
+    const vpc = new ec2.Vpc(s, 'V');
+    const lb = new elbv2.ApplicationLoadBalancer(s, 'Alb', { vpc });
+    lb.addListener('L', { port: 443, certificates: [{ certificateArn: 'arn:aws:acm:us-east-1:111111111111:certificate/x' }], defaultAction: elbv2.ListenerAction.fixedResponse(200) });
+  }).findings.find((f: any) => f.ruleId === 'QS-ELB-01');
+  assert.match(build(true).message, /TLS13-1-2-PQ-2025-09'.*accepts CBC.*usePostQuantumTlsPolicy/);
+  assert.match(build(false).message, /SslPolicy is not set/);
 });
 
 test('nested stacks are checked', () => {

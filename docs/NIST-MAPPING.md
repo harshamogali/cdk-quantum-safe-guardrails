@@ -61,7 +61,7 @@ The mapping is the author's reading of which controls each check **supports**. I
 
 ### QS-ELB-01: TLS listeners use an approved post-quantum policy
 
-Key establishment is what an attacker who records traffic today would break later. The policy must be explicit because CDK and CloudFormation otherwise fall back to ELBSecurityPolicy-2016-08.
+Key establishment is what an attacker who records traffic today would break later. The policy must be explicit because the default depends on the tool. CloudFormation, and CDK apps without the usePostQuantumTlsPolicy feature flag, get ELBSecurityPolicy-2016-08. With the flag, which new CDK projects enable, CDK sets ELBSecurityPolicy-TLS13-1-2-PQ-2025-09, which offers ML-KEM but still accepts CBC cipher suites on TLS 1.2.
 
 - **Applies to:** `AWS::ElasticLoadBalancingV2::Listener`
 - **Fix:** Set sslPolicy to SslPolicy.TLS13_12_RES_PQ, or SslPolicy.TLS13_13_PQ for TLS 1.3 only.
